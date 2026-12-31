@@ -30,12 +30,13 @@ const fresh = () => ({
     .map(([id, name], i) => ({ id, name, pos: i + 1, done: id === 'posted' })),
   labels: [['instagram', 'Instagram', '#d6336c'], ['facebook', 'Facebook', '#2f6fde'], ['tiktok', 'TikTok', '#12a5a5'], ['youtube', 'YouTube', '#d9480f'],
     ['linkedin', 'LinkedIn', '#5f4bc4'], ['email', 'Email', '#b58100'], ['blog', 'Blog', '#5c8a1f']].map(([id, name, color], i) => ({ id, name, color, pos: i + 1 })),
-  cards: []
+  pages: [], cards: []
 });
 const read = k => { try { return JSON.parse(localStorage.getItem(k)); } catch { return null; } };
 let conf = read(CONF);
 const cached = read(STORE) || {};
-let state = cached.state || fresh(), base = cached.base || null, sha = cached.sha || null;
+const upgrade = d => { if (d && !Array.isArray(d.pages)) d.pages = []; return d; }; // boards saved before pages existed
+let state = upgrade(cached.state) || fresh(), base = upgrade(cached.base) || null, sha = cached.sha || null;
 
 function cache() {
   try { localStorage.setItem(STORE, JSON.stringify({ state, base, sha })); }
@@ -44,10 +45,12 @@ function cache() {
 const byPos = (a, b) => a.pos - b.pos || (a.id < b.id ? -1 : 1);
 const lists = () => [...state.lists].sort(byPos);
 const labels = () => [...state.labels].sort(byPos);
+const pages = () => [...state.pages].sort(byPos);
+const pageOf = c => state.pages.find(p => p.id === c.page);
 const cardsIn = id => state.cards.filter(c => !c.archived && c.listId === id).sort(byPos);
 const nextPos = arr => arr.reduce((m, x) => Math.max(m, x.pos), 0) + 1;
 const isDone = c => !!(state.lists.find(l => l.id === c.listId) || {}).done;
-const newCard = (o = {}) => ({ id: uid(), title: '', notes: '', date: '', time: '', link: '', labels: [], checklist: [], archived: false,
+const newCard = (o = {}) => ({ id: uid(), title: '', page: '', format: '', notes: '', date: '', time: '', link: '', labels: [], checklist: [], archived: false,
   listId: lists()[0].id, pos: 0, ...o });
 
 function valid(d) {
@@ -65,7 +68,7 @@ function changed(redraw = true) {
 function merge(b, mine, theirs) {
   const pick = (bv, m, t) => same(m, bv) ? t : m;
   const out = { ...theirs, title: pick(b.title, mine.title, theirs.title) };
-  for (const key of ['lists', 'labels', 'cards']) {
+  for (const key of ['lists', 'labels', 'pages', 'cards']) {
     const M = new Map(mine[key].map(x => [x.id, x])), T = new Map(theirs[key].map(x => [x.id, x])), B = new Map(b[key].map(x => [x.id, x]));
     out[key] = [];
     for (const id of new Set([...T.keys(), ...M.keys()])) {
@@ -111,7 +114,7 @@ async function pull(c) {
   if (f.encoding !== 'base64') f = { sha: f.sha, content: (await gh(c, `/git/blobs/${f.sha}`)).content };
   let data; try { data = JSON.parse(dec(f.content)); } catch { /* handled below */ }
   if (!valid(data)) throw new Error(`${FILE} in the repository is damaged. Restore an earlier version from its history on GitHub.`);
-  return { sha: f.sha, data };
+  return { sha: f.sha, data: upgrade(data) };
 }
 async function push(c, data, oldSha) {
   const r = await gh(c, `/contents/${FILE}`, { method: 'PUT', body: JSON.stringify({ message: 'Update content calendar', content: enc(JSON.stringify(data, null, 1)), ...(oldSha ? { sha: oldSha } : {}) }) });
@@ -121,7 +124,7 @@ const strip = d => { const { savedAt, ...rest } = d; return rest; };
 const dirty = () => !base || !same(strip(state), strip(base));
 
 function absorb(remote) {
-  state = merge(base || { title: state.title, lists: [], labels: [], cards: [] }, state, remote.data); // no base yet: keep both sides
+  state = merge(base || { title: state.title, lists: [], labels: [], pages: [], cards: [] }, state, remote.data); // no base yet: keep both sides
   if (sha) superseded.add(sha);
   base = remote.data; sha = remote.sha; cache(); renderSoon();
 }
@@ -167,9 +170,9 @@ const nice = s => day(s).toLocaleDateString('en-US', { weekday: 'short', month: 
 const clock = t => new Date(`2000-01-01T${t}`).toLocaleTimeString('en-US', { hour: 'numeric', minute: '2-digit' });
 
 /* ---------- view ---------- */
-const ui = { view: localStorage.getItem(STORE + '-view') || 'board', q: '', on: new Set(), composer: null, month: today().slice(0, 7) };
+const ui = { view: localStorage.getItem(STORE + '-view') || 'board', q: '', on: new Set(), pg: new Set(), composer: null, month: today().slice(0, 7) };
 let drag = null, waiting = false;
-const shown = c => !c.archived && (!ui.on.size || c.labels.some(l => ui.on.has(l))) && (!ui.q || (c.title + ' ' + c.notes).toLowerCase().includes(ui.q));
+const shown = c => !c.archived && (!ui.pg.size || ui.pg.has(c.page)) && (!ui.on.size || c.labels.some(l => ui.on.has(l))) && (!ui.q || (c.title + ' ' + c.notes + ' ' + (c.format || '') + ' ' + (pageOf(c)?.name || '')).toLowerCase().includes(ui.q));
 
 function renderSoon() { // background updates must not interrupt someone's typing or dragging
   if (drag || document.activeElement?.matches('.list-name,.board-title')) waiting = true; else render();
@@ -177,13 +180,15 @@ function renderSoon() { // background updates must not interrupt someone's typin
 function settle() { if (waiting) { waiting = false; render(); } }
 
 function cardEl(c, small) {
-  const tags = labels().filter(l => c.labels.includes(l.id)), done = isDone(c), n = c.checklist.filter(i => i.done).length, t = today();
-  return h('button', { type: 'button', className: 'card' + (done ? ' is-done' : ''), 'data-id': c.id, color: tags[0]?.color, title: small ? c.title : null,
+  const pg = pageOf(c), tags = labels().filter(l => c.labels.includes(l.id)), done = isDone(c), n = c.checklist.filter(i => i.done).length, t = today();
+  return h('button', { type: 'button', className: 'card' + (pg ? ' paged' : '') + (done ? ' is-done' : ''), 'data-id': c.id, color: pg?.color || tags[0]?.color, title: small ? c.title : null,
     onclick: () => { if (!justDragged) openCard(c.id); } },
+    pg ? h('div', { className: 'page-name' }, pg.name) : null,
     tags.length ? h('div', { className: 'tags' }, tags.map(l => h('span', { className: 'tag', color: l.color }, l.name))) : null,
     small && c.time ? h('span', { className: 'time' }, clock(c.time)) : null,
     h('span', { className: small ? 't' : '' }, c.title),
-    c.date || c.checklist.length ? h('div', { className: 'meta' },
+    c.date || c.format || c.checklist.length ? h('div', { className: 'meta' },
+      c.format ? h('span', {}, c.format) : null,
       c.date ? h('span', { className: done ? '' : c.date < t ? 'late' : c.date === t ? 'is-today' : '' },
         (!done && c.date < t ? 'Late: ' : '') + (c.date === t ? 'Today' : nice(c.date)) + (c.time ? ', ' + clock(c.time) : '')) : null,
       c.checklist.length ? h('span', {}, `${n} of ${c.checklist.length} steps`) : null) : null);
@@ -197,8 +202,11 @@ function render() {
   const focusId = document.activeElement?.closest?.('.card')?.dataset.id;
   document.title = state.title; if (document.activeElement !== $('title')) $('title').value = state.title;
   $('v-board').setAttribute('aria-pressed', ui.view === 'board'); $('v-cal').setAttribute('aria-pressed', ui.view === 'cal');
-  $('filters').replaceChildren(...labels().map(l => h('button', { type: 'button', className: 'chip', color: l.color, 'aria-pressed': String(ui.on.has(l.id)),
-    onclick: () => { ui.on.has(l.id) ? ui.on.delete(l.id) : ui.on.add(l.id); render(); } }, l.name)));
+  const chips = (xs, on, cls) => xs.map(l => h('button', { type: 'button', className: cls, color: l.color, 'aria-pressed': String(on.has(l.id)),
+    onclick: () => { on.has(l.id) ? on.delete(l.id) : on.add(l.id); render(); } }, l.name));
+  const fx = $('filters').scrollLeft;
+  $('filters').replaceChildren(...chips(pages(), ui.pg, 'chip page-chip'), state.pages.length ? h('span', { className: 'split' }) : '', ...chips(labels(), ui.on, 'chip'));
+  $('filters').scrollLeft = fx;
   $('main').replaceChildren(ui.view === 'board' ? boardEl() : calEl());
   const b = document.querySelector('.board'); if (b) b.scrollLeft = x;
   document.querySelectorAll('.cards[data-list]').forEach(e => { e.scrollTop = ys[e.dataset.list] || 0; });
@@ -227,11 +235,12 @@ function boardEl() {
     const i = document.querySelector(`.list[data-list="${l.id}"] .list-name`); i.scrollIntoView({ inline: 'nearest' }); i.focus(); i.select();
   } }, 'Add a list')));
 }
+const onePage = () => ui.pg.size === 1 ? [...ui.pg][0] : '';
 function composerEl(id) {
   const close = () => { ui.composer = null; render(); };
   const add = () => {
     const t = ui.composer.text.trim(); if (!t) return close();
-    state.cards.push(newCard({ title: t, listId: id, pos: nextPos(cardsIn(id)), labels: [...ui.on] }));
+    state.cards.push(newCard({ title: t, listId: id, pos: nextPos(cardsIn(id)), page: onePage(), labels: [...ui.on] }));
     ui.composer.text = ''; changed(); $('composer').focus();
     const box = document.querySelector(`.cards[data-list="${CSS.escape(id)}"]`); box.scrollTop = box.scrollHeight;
   };
@@ -248,9 +257,9 @@ function calEl() {
   const go = n => { ui.month = iso(new Date(y, m - 1 + n, 1)).slice(0, 7); render(); };
   const days = Array.from({ length: weeks * 7 }, (_, i) => {
     const d = new Date(start.getFullYear(), start.getMonth(), start.getDate() + i), s = iso(d);
-    const cs = (by[s] || []).sort((a, b) => (a.time || '99').localeCompare(b.time || '99') || byPos(a, b));
+    const cs = (by[s] || []).sort((a, b) => (a.time || '99').localeCompare(b.time || '99') || (pageOf(a)?.pos ?? 99) - (pageOf(b)?.pos ?? 99) || byPos(a, b));
     return h('div', { className: 'day' + (d.getMonth() !== m - 1 ? ' out' : '') + (s === t ? ' today' : '') + (cs.length ? '' : ' empty'), 'data-date': s },
-      h('button', { type: 'button', className: 'day-n', 'aria-label': `Add a post on ${nice(s)}`, title: 'Add a post on this day', onclick: () => openCard(null, { date: s }) },
+      h('button', { type: 'button', className: 'day-n', 'aria-label': `Add a post on ${nice(s)}`, title: 'Add a post on this day', onclick: () => openCard(null, { date: s, page: onePage() }) },
         h('span', { className: 'short' }, String(d.getDate())), h('span', { className: 'long' }, nice(s))), cs.map(c => cardEl(c, true)));
   });
   const loose = (by[''] || []).filter(c => !isDone(c)).sort(byPos);
@@ -373,6 +382,9 @@ function openCard(id, preset) {
       field('List', h('select', { onchange: e => { set('listId', e.target.value); set('pos', nextPos(cardsIn(e.target.value).filter(x => x.id !== id))); } }, lists().map(l => h('option', { value: l.id, selected: l.id === c.listId }, l.name)))),
       field('Post date', h('input', { type: 'date', value: c.date, onchange: e => set('date', e.target.value) })),
       field('Time', h('input', { type: 'time', value: c.time, onchange: e => set('time', e.target.value) }))),
+    h('div', { className: 'row' },
+      state.pages.length ? field('Page', h('select', { onchange: e => set('page', e.target.value) }, h('option', { value: '', selected: !pageOf(c) }, 'No page'), pages().map(p => h('option', { value: p.id, selected: p.id === c.page }, p.name)))) : null,
+      field('Format', h('input', { type: 'text', value: c.format || '', placeholder: 'Reel, carousel, static…', onchange: e => set('format', e.target.value.trim()) }))),
     h('div', { className: 'wrap', role: 'group', 'aria-label': 'Channels' }, labels().map(l => h('button', { type: 'button', className: 'chip', color: l.color, 'aria-pressed': String(c.labels.includes(l.id)),
       onclick: e => { const has = get().labels.includes(l.id); e.currentTarget.setAttribute('aria-pressed', !has); set('labels', has ? get().labels.filter(x => x !== l.id) : [...get().labels, l.id]); } }, l.name))),
     field('Caption and notes', h('textarea', { rows: 6, value: c.notes, oninput: e => set('notes', e.target.value) })),
@@ -416,10 +428,10 @@ function parseLine(raw) {
   return { title: s, date, on: true };
 }
 function openPaste() {
-  let rows = [], target = lists()[0].id;
+  let rows = [], target = lists()[0].id, page = onePage();
   const out = h('div', { className: 'found' }), go = btn('Add posts', () => {
     const add = rows.filter(r => r.on && r.title.trim()), ids = new Set(); let p = nextPos(cardsIn(target));
-    for (const r of add) { const c = newCard({ title: r.title.trim(), date: r.date, listId: target, pos: p++ }); ids.add(c.id); state.cards.push(c); }
+    for (const r of add) { const c = newCard({ title: r.title.trim(), date: r.date, page, listId: target, pos: p++ }); ids.add(c.id); state.cards.push(c); }
     changed(); shut(); toast(`Added ${add.length} post${add.length === 1 ? '' : 's'}`, 'Undo', () => { state.cards = state.cards.filter(c => !ids.has(c.id)); changed(); });
   }, 'primary');
   const count = () => { const n = rows.filter(r => r.on).length; go.disabled = !n; go.textContent = n ? `Add ${n} post${n === 1 ? '' : 's'}` : 'Add posts'; };
@@ -430,6 +442,7 @@ function openPaste() {
   const box = h('textarea', { rows: 6, 'aria-label': 'Text from Slack', placeholder: 'Jan 5 - Market update reel\n1/7: Open house carousel\nBuyer tips email', oninput: e => { rows = e.target.value.split('\n').map(parseLine).filter(Boolean); draw(); } });
   show(h('h2', {}, 'Paste from Slack'), h('p', { className: 'soft' }, 'Copy the message in Slack and paste it here. Each line becomes a post, and dates like “Jan 5” or “1/5” are picked up. Fix or untick anything before adding.'),
     box, out, field('Add them to', h('select', { onchange: e => { target = e.target.value; } }, lists().map(l => h('option', { value: l.id }, l.name)))),
+    state.pages.length ? field('Page', h('select', { onchange: e => { page = e.target.value; } }, h('option', { value: '' }, 'No page'), pages().map(p => h('option', { value: p.id, selected: p.id === page }, p.name)))) : null,
     h('div', { className: 'foot' }, go, btn('Cancel', shut, 'plain')));
   count(); box.focus();
 }
@@ -458,7 +471,7 @@ function connectEl() {
       if (r) { // keep anything already made on this device
         const mine = state.cards, used = new Set(mine.map(x => x.listId)), tagged = new Set(mine.flatMap(x => x.labels)), m = clone(r.data);
         const join = (k, xs) => { const has = new Set(m[k].map(x => x.id)); m[k].push(...xs.filter(x => !has.has(x.id))); };
-        join('lists', state.lists.filter(l => used.has(l.id))); join('labels', state.labels.filter(l => tagged.has(l.id))); join('cards', mine);
+        join('pages', state.pages); join('lists', state.lists.filter(l => used.has(l.id))); join('labels', state.labels.filter(l => tagged.has(l.id))); join('cards', mine);
         state = m; base = r.data; sha = r.sha;
       } else { base = null; sha = null; }
       conf = c; localStorage.setItem(CONF, JSON.stringify(c)); cache(); render(); await sync();
@@ -472,19 +485,29 @@ function connectEl() {
     h('div', { className: 'row' }, field('GitHub username', owner), field('Repository', repo)), field('Token', token),
     h('p', { className: 'soft' }, 'The token stays in this browser and is only sent to GitHub. Don’t connect on a shared computer.'), err, h('div', {}, go)];
 }
+function tagEditor(heading, word, key, on, clear, uses) {
+  const all = () => [...state[key]].sort(byPos), label = word === 'page' ? 'Page name' : 'Channel name';
+  return [h('h3', {}, heading), h('div', { className: 'found' }, all().map(l => { const get = () => state[key].find(x => x.id === l.id); return h('div', { className: 'row' },
+    h('input', { type: 'color', value: l.color, 'aria-label': `Color for ${l.name}`, onchange: e => { get().color = e.target.value; changed(); } }),
+    h('input', { type: 'text', value: l.name, maxLength: 30, 'aria-label': label, onchange: e => { const v = e.target.value.trim(); if (v) { get().name = v; changed(); } else e.target.value = get().name; } }),
+    btn('Remove', () => {
+      const n = state.cards.filter(c => uses(c, l.id)).length;
+      if (n && !confirm(`Remove “${l.name}”? ${n} post${n === 1 ? '' : 's'} will stay on the board without it.`)) return;
+      state[key] = state[key].filter(x => x.id !== l.id); state.cards.forEach(c => { if (uses(c, l.id)) clear(c, l.id); }); on.delete(l.id); changed(); openSettings();
+    }, 'plain')); })),
+    h('div', {}, btn(`Add a ${word}`, () => { state[key].push({ id: uid(), name: `New ${word}`, color: '#5b6b8c', pos: nextPos(state[key]) }); changed(); openSettings(); const a = $('dlg').querySelectorAll(`[aria-label="${label}"]`); a[a.length - 1].focus(); a[a.length - 1].select(); }))];
+}
 function openSettings() {
   const old = state.cards.filter(c => c.archived), file = h('input', { type: 'file', accept: '.json,application/json', hidden: true, onchange: async e => {
     let d; try { d = JSON.parse(await e.target.files[0].text()); } catch { /* handled below */ }
     if (!valid(d)) return toast('That file isn’t a backup from this board.');
+    upgrade(d);
     if (!confirm(`Replace everything on this board with the backup (${d.cards.length} posts)?`)) return;
     state = d; changed(); shut(); toast('Backup restored');
   } });
   show(h('h2', {}, 'Settings'), h('h3', {}, 'GitHub'), connectEl(),
-    h('h3', {}, 'Channels'), h('div', { className: 'found' }, labels().map(l => { const get = () => state.labels.find(x => x.id === l.id); return h('div', { className: 'row' },
-      h('input', { type: 'color', value: l.color, 'aria-label': `Colour for ${l.name}`, onchange: e => { get().color = e.target.value; changed(); } }),
-      h('input', { type: 'text', value: l.name, maxLength: 30, 'aria-label': 'Channel name', onchange: e => { const v = e.target.value.trim(); if (v) { get().name = v; changed(); } else e.target.value = get().name; } }),
-      btn('Remove', () => { state.labels = state.labels.filter(x => x.id !== l.id); state.cards.forEach(c => { c.labels = c.labels.filter(x => x !== l.id); }); ui.on.delete(l.id); changed(); openSettings(); }, 'plain')); })),
-    h('div', {}, btn('Add a channel', () => { state.labels.push({ id: uid(), name: 'New channel', color: '#5b6b8c', pos: nextPos(state.labels) }); changed(); openSettings(); const a = $('dlg').querySelectorAll('[aria-label="Channel name"]'); a[a.length - 1].focus(); a[a.length - 1].select(); })),
+    tagEditor('Pages', 'page', 'pages', ui.pg, c => { c.page = ''; }, (c, id) => c.page === id),
+    tagEditor('Channels', 'channel', 'labels', ui.on, (c, id) => { c.labels = c.labels.filter(x => x !== id); }, (c, id) => c.labels.includes(id)),
     h('h3', {}, `Archived posts (${old.length})`), old.length ? h('div', { className: 'found' }, old.map(c => h('div', { className: 'row' }, h('span', { className: 'grow' }, c.title),
       btn('Restore', () => { const x = state.cards.find(y => y.id === c.id); if (x) x.archived = false; changed(); openSettings(); }),
       btn('Delete', () => { if (confirm(`Delete “${c.title}” for good?`)) { state.cards = state.cards.filter(x => x.id !== c.id); changed(); openSettings(); } }, 'plain')))) : h('p', { className: 'soft' }, 'Posts you archive show up here.'),
@@ -504,7 +527,7 @@ $('title').addEventListener('keydown', e => { if (e.key === 'Enter') e.target.bl
 $('title').addEventListener('blur', () => setTimeout(settle));
 $('search').addEventListener('input', e => { ui.q = e.target.value.trim().toLowerCase(); render(); });
 for (const [id, v] of [['v-board', 'board'], ['v-cal', 'cal']]) $(id).addEventListener('click', () => { ui.view = v; localStorage.setItem(STORE + '-view', v); render(); });
-$('new').addEventListener('click', () => openCard(null, { labels: [...ui.on] }));
+$('new').addEventListener('click', () => openCard(null, { page: onePage(), labels: [...ui.on] }));
 $('paste').addEventListener('click', openPaste);
 $('settings').addEventListener('click', openSettings);
 $('status').addEventListener('click', openSettings);
@@ -513,7 +536,7 @@ addEventListener('online', () => sync(true));
 addEventListener('beforeunload', e => { if (conf && dirty()) e.preventDefault(); });
 addEventListener('storage', e => { // same board open in two tabs
   if (e.key === CONF) location.reload();
-  if (e.key === STORE && !conf && e.newValue) { const d = JSON.parse(e.newValue); if (valid(d.state)) { state = d.state; renderSoon(); } }
+  if (e.key === STORE && !conf && e.newValue) { const d = JSON.parse(e.newValue); if (valid(d.state)) { state = upgrade(d.state); renderSoon(); } }
 });
 setInterval(() => { if (!document.hidden) sync(true); }, 60000);
 idleStatus(); render(); sync(true);
